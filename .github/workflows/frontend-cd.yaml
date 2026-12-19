@@ -1,0 +1,84 @@
+name: Frontend Continuous Deployment
+
+on:
+  push:
+    branches: [main]
+    paths: ["starter/frontend/**"]
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: starter/frontend
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "18.14.2"
+          cache: npm
+          cache-dependency-path: starter/frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "18.14.2"
+          cache: npm
+          cache-dependency-path: starter/frontend/package-lock.json
+      - run: npm ci
+      - run: CI=true npm run test
+
+  build:
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    outputs:
+      registry: ${{ steps.login.outputs.registry }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: login
+      - name: Build and push image
+        env:
+          REGISTRY: ${{ steps.login.outputs.registry }}
+          REACT_APP_MOVIE_API_URL: ${{ vars.REACT_APP_MOVIE_API_URL }}
+        run: |
+          IMAGE="$REGISTRY/frontend:$GITHUB_SHA"
+          test -n "$REACT_APP_MOVIE_API_URL"
+          docker build --build-arg REACT_APP_MOVIE_API_URL="$REACT_APP_MOVIE_API_URL" -t "$IMAGE" .
+          docker push "$IMAGE"
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.35.0
+      - uses: imranismail/setup-kustomize@v2
+      - name: Deploy to EKS
+        env:
+          REGISTRY: ${{ needs.build.outputs.registry }}
+        run: |
+          aws eks update-kubeconfig --name cluster --region us-east-1
+          cd k8s
+          kustomize edit set image frontend="$REGISTRY/frontend:$GITHUB_SHA"
+          kustomize build | kubectl apply -f -
+          kubectl rollout status deployment/frontend --timeout=300s
